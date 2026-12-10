@@ -15,6 +15,9 @@ internal static class Program
         bool silent = args.Any(argument =>
             argument.Equals("/silent", StringComparison.OrdinalIgnoreCase));
 
+        bool hwinfo = args.Any(argument =>
+            argument.Equals("/hwinfo", StringComparison.OrdinalIgnoreCase));
+
         if (args.Any(argument =>
                 argument.Equals("/uninstall", StringComparison.OrdinalIgnoreCase)))
         {
@@ -26,7 +29,7 @@ internal static class Program
         {
             try
             {
-                Installer.Install(true, false, _ => { });
+                Installer.Install(true, hwinfo, false, _ => { });
             }
             catch (Exception exception)
             {

@@ -90,7 +90,7 @@ the first missing index.
 
 ## Tray
 
-`PerformanceMonitorTray.exe` is a C# WinForms app (0.3.1) targeting .NET
+`PerformanceMonitorTray.exe` is a C# WinForms app (0.3.2) targeting .NET
 Framework 4.8, which is inbox on Windows 10 and 11, so it has no runtime
 prerequisite. It holds no state and does no sampling. It is optional and per
 user; closing it leaves the service and the wallpapers untouched.
@@ -192,6 +192,12 @@ Silent install, used for testing and scripts:
 
 ```powershell
 PerformanceMonitorSetup.exe /silent
+```
+
+Add `/hwinfo` to also install HWiNFO through winget, hidden and unattended:
+
+```powershell
+PerformanceMonitorSetup.exe /silent /hwinfo
 ```
 
 Uninstall from Apps and Features, or run:

@@ -240,6 +240,7 @@ internal sealed class SetupForm : Form
             Installer.Install(
                 _startup.Checked,
                 _hwinfo != null && _hwinfo.Checked,
+                true,
                 Report);
 
             _installedNow = true;

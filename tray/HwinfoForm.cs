@@ -444,7 +444,7 @@ internal sealed class HwinfoForm : Form
             Process.Start(new ProcessStartInfo
             {
                 FileName = HwinfoProbe.FindWinget(),
-                Arguments = "install --id HWiNFO.HWiNFO -e --source winget --accept-package-agreements --accept-source-agreements",
+                Arguments = "install --id REALiX.HWiNFO -e --source winget --accept-package-agreements --accept-source-agreements",
                 Verb = "runas",
                 UseShellExecute = true,
             });

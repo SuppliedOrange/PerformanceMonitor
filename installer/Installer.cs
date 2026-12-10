@@ -46,7 +46,7 @@ internal static class Installer
         }
     }
 
-    public static void Install(bool loginStartup, bool installHwinfo, Action<string> report)
+    public static void Install(bool loginStartup, bool installHwinfo, bool interactive, Action<string> report)
     {
         report("Stopping any existing service...");
         StopService(report);
@@ -85,7 +85,7 @@ internal static class Installer
 
         if (installHwinfo && !HwinfoInstalled)
         {
-            InstallHwinfo(report);
+            InstallHwinfo(interactive, report);
         }
 
         report("Installed. The tray is running.");
@@ -401,49 +401,167 @@ internal static class Installer
         }
     }
 
-    private static void InstallHwinfo(Action<string> report)
+    private static void InstallHwinfo(bool interactive, Action<string> report)
     {
-        report("Starting HWiNFO setup...");
-
         string winget = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "Microsoft",
             "WindowsApps",
             "winget.exe");
 
-        try
+        const string arguments =
+            "install --id REALiX.HWiNFO -e --source winget --accept-package-agreements --accept-source-agreements";
+
+        if (!File.Exists(winget))
         {
-            if (File.Exists(winget))
+            if (!interactive)
             {
-                Process.Start(new ProcessStartInfo(
-                    winget,
-                    "install --id HWiNFO.HWiNFO -e --source winget --accept-package-agreements --accept-source-agreements")
-                {
-                    UseShellExecute = true,
-                });
+                throw new InvalidOperationException(
+                    "winget is not available; install HWiNFO from hwinfo.com.");
             }
-            else
+
+            try
             {
                 Process.Start(new ProcessStartInfo("https://www.hwinfo.com/download/")
                 {
                     UseShellExecute = true,
                 });
             }
+            catch
+            {
+                // The message below still explains where to get it.
+            }
 
             MessageBox.Show(
-                "Finish the HWiNFO window, then open the tray's HWiNFO panel to enable Gadget reporting.",
+                "winget is not available. Install HWiNFO from hwinfo.com, then open the tray's HWiNFO panel.",
                 "Performance Monitor",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information);
+
+            return;
         }
-        catch (Exception exception)
+
+        report("Installing HWiNFO, this can take a minute...");
+
+        if (!interactive)
+        {
+            string result = RunCapture(winget, arguments, 300000);
+
+            if (!HwinfoInstalled)
+            {
+                throw new InvalidOperationException(
+                    "HWiNFO did not install.\n\n" + Trim(result));
+            }
+
+            return;
+        }
+
+        string output = "";
+        Exception failure = null;
+
+        // Keep the setup window responsive while winget downloads and runs the
+        // Inno installer. The winget console is hidden; the progress window says
+        // what is happening, and the result is reported afterwards.
+        using ProgressForm progress = new("Installing HWiNFO");
+        progress.Show();
+        Application.DoEvents();
+
+        Thread worker = new(() =>
+        {
+            try
+            {
+                output = RunCapture(winget, arguments, 300000);
+            }
+            catch (Exception exception)
+            {
+                failure = exception;
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "hwinfo-install",
+        };
+
+        worker.Start();
+
+        while (worker.IsAlive)
+        {
+            Application.DoEvents();
+            Thread.Sleep(50);
+        }
+
+        progress.Close();
+
+        if (HwinfoInstalled)
         {
             MessageBox.Show(
-                "Could not start the HWiNFO setup: " + exception.Message + "\n\nDownload it from hwinfo.com.",
+                "HWiNFO is installed. Open the tray's HWiNFO panel to turn on Gadget reporting, then tick the readings you want.",
                 "Performance Monitor",
                 MessageBoxButtons.OK,
-                MessageBoxIcon.Warning);
+                MessageBoxIcon.Information);
+
+            return;
         }
+
+        string detail = failure != null ? failure.Message : Trim(output);
+
+        MessageBox.Show(
+            "HWiNFO did not install." +
+            (detail.Length > 0 ? "\n\nwinget said:\n" + detail : "") +
+            "\n\nYou can install it from hwinfo.com.",
+            "Performance Monitor",
+            MessageBoxButtons.OK,
+            MessageBoxIcon.Warning);
+    }
+
+    /// <summary>Runs a command hidden and returns its combined output.</summary>
+    private static string RunCapture(string fileName, string arguments, int timeoutMs)
+    {
+        ProcessStartInfo info = new(fileName, arguments)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            WindowStyle = ProcessWindowStyle.Hidden,
+        };
+
+        using Process process = Process.Start(info)
+            ?? throw new InvalidOperationException("Could not start winget.");
+
+        string stdout = process.StandardOutput.ReadToEnd();
+        string stderr = process.StandardError.ReadToEnd();
+
+        if (!process.WaitForExit(timeoutMs))
+        {
+            try
+            {
+                process.Kill();
+            }
+            catch
+            {
+                // Timed out.
+            }
+
+            return "timed out";
+        }
+
+        return (stdout + "\n" + stderr).Trim();
+    }
+
+    /// <summary>Keeps the failure message readable when winget is verbose.</summary>
+    private static string Trim(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return "";
+        }
+
+        string[] lines = text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+
+        return lines.Length <= 6
+            ? string.Join("\n", lines)
+            : string.Join("\n", lines, lines.Length - 6, 6);
     }
 
     private static void ScheduleDirectoryDelete(string directory)
