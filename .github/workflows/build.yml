@@ -1,0 +1,104 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Build the service
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = '0'
+          go build -trimpath -ldflags "-s -w" -o PerformanceMonitor-Go.exe .
+          if (-not (Test-Path PerformanceMonitor-Go.exe)) { throw 'service build failed' }
+
+      - name: Build the tray and installer
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
+          if (-not (Test-Path PerformanceMonitorSetup.exe)) { throw 'installer build failed' }
+
+      - name: Check the tag matches the setup version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}".TrimStart('v')
+          $version = (Get-Item PerformanceMonitorSetup.exe).VersionInfo.FileVersion
+          Write-Output "tag $tag, setup $version"
+          if (-not $version.StartsWith($tag)) { throw "Tag $tag does not match setup version $version" }
+
+      - name: Write the checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash PerformanceMonitorSetup.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  PerformanceMonitorSetup.exe" | Set-Content -Path PerformanceMonitorSetup.exe.sha256 -Encoding ascii
+          Get-Content PerformanceMonitorSetup.exe.sha256
+
+      - name: Attest build provenance
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: PerformanceMonitorSetup.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: setup
+          path: |
+            PerformanceMonitorSetup.exe
+            PerformanceMonitorSetup.exe.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: setup
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: .github/release-body.md
+          files: |
+            PerformanceMonitorSetup.exe
+            PerformanceMonitorSetup.exe.sha256
+          fail_on_unmatched_files: true
+          generate_release_notes: false

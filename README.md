@@ -46,6 +46,17 @@ The latest `PerformanceMonitorSetup.exe` is on the releases page:
 
 https://github.com/SuppliedOrange/PerformanceMonitor/releases/latest
 
+Releases are built by GitHub Actions from the tagged commit, not uploaded by
+hand. Each release includes a SHA-256 file and a build provenance attestation.
+Verify a download with:
+
+```powershell
+Get-FileHash .\PerformanceMonitorSetup.exe -Algorithm SHA256
+gh attestation verify PerformanceMonitorSetup.exe --repo SuppliedOrange/PerformanceMonitor
+```
+
+The workflow is in `.github/workflows/build.yml`.
+
 ## Contract
 
 Nothing a wallpaper sees has changed.

@@ -27,6 +27,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies.net48" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
     <EmbeddedResource Include="payload\PerformanceMonitor-Go.exe" />
     <EmbeddedResource Include="payload\PerformanceMonitorTray.exe" />
     <EmbeddedResource Include="payload\app.ico" />
