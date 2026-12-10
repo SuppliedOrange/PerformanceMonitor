@@ -2,8 +2,8 @@
 #
 #   powershell -ExecutionPolicy Bypass -File build.ps1
 #
-# The service binary must already exist at the project root. It is built on a
-# Linux box with deploy\build.sh; this script packages it.
+# The service binary must already exist at the project root. Build it with
+# `go build` (see README) or let the GitHub Actions workflow do both steps.
 
 param(
     [string]$ServiceExe = ""

@@ -1,16 +1,14 @@
-#!/bin/bash
-# Build the Windows service binary from the source tree in /tmp/pmgo-src.
-# Run on a Linux box with Go; the Windows desktop does not build Go.
+# Build the Windows service binary.
 #
-# The tray is C#. Build it separately with tray/build.ps1 on Windows.
+# Run from the repository root:
+#   go build -trimpath -ldflags "-s -w" -o PerformanceMonitor-Go.exe .
+#
+# This is kept for people who prefer a shell script over the one liner. The
+# GitHub Actions workflow does the same thing on windows-latest.
 set -eu
 
-cd /tmp/pmgo-src
-
-export GOOS=windows
-export GOARCH=amd64
 export CGO_ENABLED=0
 
-go build -trimpath -ldflags "-s -w" -o /tmp/PerformanceMonitor-Go.exe .
+go build -trimpath -ldflags "-s -w" -o PerformanceMonitor-Go.exe .
 
-ls -l /tmp/PerformanceMonitor-Go.exe
+ls -l PerformanceMonitor-Go.exe
