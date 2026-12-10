@@ -1,7 +1,10 @@
-dist/
-build/
-__pycache__/
+# Build output
+*.exe
+bin/
+obj/
+installer/payload/
+
+# Local
+*.user
 *.log
-*.pyc
-*.history
-.vscode/
+.vs/
