@@ -29,12 +29,23 @@ internal static class Program
         {
             try
             {
+                // Same guard as the panel: HWiNFO rewrites its settings on
+                // exit, so enabling the switch while it runs would be lost.
+
+                if (HwinfoProbe.IsRunning())
+                {
+                    Log.Write("gadget switch not enabled: HWiNFO is running");
+                    Environment.ExitCode = 1;
+                    return;
+                }
+
                 HwinfoProbe.EnableGadget();
                 Log.Write("gadget switch enabled from command line");
             }
             catch (Exception exception)
             {
                 Log.Error("gadget switch", exception);
+                Environment.ExitCode = 1;
             }
 
             return;
@@ -50,14 +61,100 @@ internal static class Program
             catch (Exception exception)
             {
                 Log.Error("selftest", exception);
+                Environment.ExitCode = 1;
             }
 
+            return;
+        }
+
+        if (arguments.Any(argument =>
+                argument.Equals("--hwinfo-setup", StringComparison.OrdinalIgnoreCase)))
+        {
+            Environment.ExitCode = HwinfoSetup.RunSetup();
+            return;
+        }
+
+        // One tray per session. A second launch (Start Menu shortcut while
+        // the tray is already running) leaves an activation note the running
+        // tray picks up on its next poll, instead of a duplicate icon.
+
+        using Mutex single = new(true, @"Local\PerformanceMonitorTray", out bool createdNew);
+
+        if (!createdNew)
+        {
+            TrayActivation.Request(arguments);
+            Log.Write("second tray launch forwarded to the running tray");
             return;
         }
 
         // There is deliberately no main form. An ApplicationContext keeps the
         // process alive on its own, so closing a dialog can never end the tray.
         Application.Run(new TrayContext());
+    }
+}
+
+/// <summary>Second-instance activation through a note file in %TEMP%.</summary>
+internal static class TrayActivation
+{
+    private static readonly string NotePath = Path.Combine(
+        Path.GetTempPath(),
+        "PerformanceMonitorTray.activate");
+
+    public static void Request(string[] arguments)
+    {
+        string panel = PanelFor(arguments);
+
+        if (panel.Length == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            File.WriteAllText(NotePath, panel);
+        }
+        catch
+        {
+            // The running tray also polls; a lost note is not fatal.
+        }
+    }
+
+    public static string Consume()
+    {
+        try
+        {
+            if (!File.Exists(NotePath))
+            {
+                return "";
+            }
+
+            string panel = File.ReadAllText(NotePath).Trim();
+            File.Delete(NotePath);
+            return panel;
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static string PanelFor(string[] arguments)
+    {
+        if (arguments.Any(argument =>
+                argument.Equals("-settings", StringComparison.OrdinalIgnoreCase) ||
+                argument.Equals("--settings", StringComparison.OrdinalIgnoreCase)))
+        {
+            return "settings";
+        }
+
+        if (arguments.Any(argument =>
+                argument.Equals("-hwinfo", StringComparison.OrdinalIgnoreCase) ||
+                argument.Equals("--hwinfo", StringComparison.OrdinalIgnoreCase)))
+        {
+            return "hwinfo";
+        }
+
+        return "";
     }
 }
 
@@ -73,6 +170,7 @@ internal sealed class TrayContext : ApplicationContext
 
     private StatusInfo _status = new();
     private bool _reachable;
+    private int _refreshing;
 
     public TrayContext()
     {
@@ -150,6 +248,8 @@ internal sealed class TrayContext : ApplicationContext
 
     private void PollLoop()
     {
+        bool failLogged = false;
+
         while (true)
         {
             StatusInfo status = null;
@@ -158,11 +258,20 @@ internal sealed class TrayContext : ApplicationContext
             try
             {
                 status = PipeClient.GetStatus();
+                failLogged = false;
             }
             catch (Exception exception)
             {
                 error = exception.Message;
-                Log.Error("status poll", exception);
+
+                // Log once per outage, not every two seconds: a stopped
+                // service should not churn the tray log forever.
+
+                if (!failLogged)
+                {
+                    Log.Error("status poll", exception);
+                    failLogged = true;
+                }
             }
 
             try
@@ -175,6 +284,38 @@ internal sealed class TrayContext : ApplicationContext
             }
 
             Thread.Sleep(2000);
+            CheckActivation();
+        }
+    }
+
+    private void CheckActivation()
+    {
+        string panel = TrayActivation.Consume();
+
+        if (panel.Length == 0)
+        {
+            return;
+        }
+
+        Log.Write("opening requested panel from second launch");
+
+        try
+        {
+            _anchor.BeginInvoke(new Action(() =>
+            {
+                if (panel == "hwinfo")
+                {
+                    OpenHwinfo();
+                }
+                else
+                {
+                    OpenSettings();
+                }
+            }));
+        }
+        catch
+        {
+            // The tray is shutting down.
         }
     }
 
@@ -220,28 +361,45 @@ internal sealed class TrayContext : ApplicationContext
 
     private void RefreshSoon()
     {
+        // Single-flight: the service pipe is handled one connection at a
+        // time per instance, so overlapping refreshes only manufacture
+        // connect timeouts and an out-of-order status overwrite.
+
+        if (Interlocked.CompareExchange(ref _refreshing, 1, 0) != 0)
+        {
+            return;
+        }
+
         ThreadPool.QueueUserWorkItem(_ =>
         {
-            StatusInfo status = null;
-            string error = null;
-
             try
             {
-                status = PipeClient.GetStatus();
-            }
-            catch (Exception exception)
-            {
-                error = exception.Message;
-                Log.Error("status poll", exception);
-            }
+                StatusInfo status = null;
+                string error = null;
 
-            try
-            {
-                _anchor.BeginInvoke(new Action(() => ApplyStatus(status, error)));
+                try
+                {
+                    status = PipeClient.GetStatus();
+                }
+                catch (Exception exception)
+                {
+                    // The poll loop owns failure logging; this refresh only
+                    // needs to show the unreachable state.
+                    error = exception.Message;
+                }
+
+                try
+                {
+                    _anchor.BeginInvoke(new Action(() => ApplyStatus(status, error)));
+                }
+                catch
+                {
+                    // The tray is shutting down.
+                }
             }
-            catch
+            finally
             {
-                // The tray is shutting down.
+                Volatile.Write(ref _refreshing, 0);
             }
         });
     }

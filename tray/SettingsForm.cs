@@ -160,9 +160,25 @@ internal sealed class SettingsForm : Form
             return;
         }
 
+        // Only touch the service when a service setting actually changed.
+        // Reloading restarts sampling (and, in the service, preserves the
+        // on/off state), so toggling only the login entry must not restart
+        // anything.
+
+        bool serviceChanged =
+            port != _status.Port ||
+            _psutilToggle.Checked != _status.CollectPsutil ||
+            _hwinfoToggle.Checked != _status.CollectHwinfo;
+
         try
         {
-            PipeClient.ApplySettings(port, _psutilToggle.Checked, _hwinfoToggle.Checked, _status.UserSid);
+            if (serviceChanged)
+            {
+                PipeClient.ApplySettings(port, _psutilToggle.Checked, _hwinfoToggle.Checked, _status.UserSid);
+                _status.Port = port;
+                _status.CollectPsutil = _psutilToggle.Checked;
+                _status.CollectHwinfo = _hwinfoToggle.Checked;
+            }
         }
         catch (Exception exception)
         {
@@ -176,7 +192,11 @@ internal sealed class SettingsForm : Form
         }
         catch (Exception exception)
         {
+            // Stay open so the user can retry the login entry alone; any
+            // service settings above were already applied and are recorded
+            // in _status, so a retry will not reload them again.
             ShowError("Settings were saved, but the login entry failed: " + exception.Message);
+            return;
         }
 
         DialogResult = DialogResult.OK;

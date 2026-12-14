@@ -5,6 +5,7 @@ using System.Linq;
 using System.Reflection;
 using System.ServiceProcess;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -42,7 +43,8 @@ internal static class Installer
         get
         {
             string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-            return File.Exists(Path.Combine(programFiles, "HWiNFO64", "HWiNFO64.exe"));
+            return File.Exists(Path.Combine(programFiles, "HWiNFO64", "HWiNFO64.exe")) ||
+                File.Exists(Path.Combine(programFiles, "HWiNFO32", "HWiNFO32.exe"));
         }
     }
 
@@ -65,6 +67,10 @@ internal static class Installer
         report("Creating the service...");
         CreateService();
 
+        // Register the uninstall entry before the cosmetic steps, so a
+        // failure there still leaves a repairable, uninstallable install.
+        WriteUninstallEntry();
+
         report("Creating the shortcut...");
         CreateShortcut();
         RemoveLegacyShortcut();
@@ -78,8 +84,6 @@ internal static class Installer
             RemoveLoginStartup();
         }
 
-        WriteUninstallEntry();
-
         report("Starting the tray...");
         StartTray();
 
@@ -91,7 +95,7 @@ internal static class Installer
         report("Installed. The tray is running.");
     }
 
-    public static void Uninstall(Action<string> report)
+    public static void Uninstall(Action<string> report, bool uninstallHwinfo = false)
     {
         report("Stopping the service...");
         StopService(report);
@@ -100,10 +104,9 @@ internal static class Installer
         StopTray();
 
         report("Removing shortcuts and login entry...");
-        RemoveLoginStartup();
+        RemoveLoginStartupEverywhere();
+        RemoveTrayState();
         RemoveShortcuts();
-        RemoveUninstallEntry();
-
         report("Removing data...");
         TryDeleteDirectory(Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
@@ -111,6 +114,19 @@ internal static class Installer
 
         report("Removing files...");
         ScheduleDirectoryDelete(InstallDirectory);
+
+        // HWiNFO is a separate product the user may want to keep for other
+        // tools, so removing it is always an explicit extra choice, never a
+        // side effect of uninstalling this app.
+        if (uninstallHwinfo && HwinfoInstalled)
+        {
+            report("Uninstalling HWiNFO...");
+            UninstallHwinfo(report);
+        }
+
+        // The Apps and Features entry goes last, after the files it points
+        // at are gone, so a failed cleanup keeps a working retry path.
+        RemoveUninstallEntry();
     }
 
     private static void StopService(Action<string> report)
@@ -162,6 +178,11 @@ internal static class Installer
 
             Thread.Sleep(250);
         }
+
+        // Proceeding anyway would copy binaries over a service that may
+        // still be running them; fail loudly with the retry path intact.
+        throw new InvalidOperationException(
+            "The previous PerformanceMonitor service is still present. Reboot, or remove it with sc.exe delete PerformanceMonitor, then run setup again.");
     }
 
     private static bool ServiceExists()
@@ -202,6 +223,7 @@ internal static class Installer
         }
 
         Run("sc.exe", "description " + ServiceName + " \"" + Description + "\"", 20000, out _);
+        Run("sc.exe", "failure " + ServiceName + " reset= 86400 actions= restart/60000/restart/60000/restart/60000", 20000, out _);
         Run("sc.exe", "start " + ServiceName, 20000, out output);
 
         using ServiceController service = new(ServiceName);
@@ -222,9 +244,33 @@ internal static class Installer
         using Stream stream = OpenResource(suffix)
             ?? throw new InvalidOperationException("The installer is missing " + suffix + ".");
 
-        using FileStream file = File.Create(target);
-        stream.CopyTo(file);
+        // Write beside the target, then replace in one move, so a failed
+        // copy never leaves a truncated executable behind.
+        string temporary = target + ".tmp";
+
+        using (FileStream file = File.Create(temporary))
+        {
+            stream.CopyTo(file);
+        }
+
+        // MOVEFILE_REPLACE_EXISTING (0x1) | MOVEFILE_COPY_ALLOWED (0x2).
+        if (!MoveFileEx(temporary, target, 0x3))
+        {
+            try
+            {
+                File.Delete(temporary);
+            }
+            catch
+            {
+                // The failure below is the one that matters.
+            }
+
+            throw new InvalidOperationException("Could not install " + Path.GetFileName(target) + ".");
+        }
     }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern bool MoveFileEx(string existingFileName, string newFileName, int flags);
 
     private static Stream OpenResource(string suffix)
     {
@@ -311,6 +357,95 @@ internal static class Installer
         key?.DeleteValue(RunValueName, false);
     }
 
+    // Uninstall cleanup across every loaded user hive, so other users do
+    // not keep a Run entry pointing at a deleted tray. Best effort per
+    // hive: one that cannot be opened must not block the rest.
+    // The tray's own state: its first-run marker key and temp log files.
+    // Leaving the marker behind suppressed the first-run window on the
+    // next install, which reads as leftover junk rather than a preference.
+    private static void RemoveTrayState()
+    {
+        try
+        {
+            Registry.CurrentUser.DeleteSubKeyTree(@"Software\PerformanceMonitor", false);
+        }
+        catch
+        {
+            // Best effort: a locked or already-gone key must not block uninstall.
+        }
+
+        try
+        {
+            foreach (string sid in Registry.Users.GetSubKeyNames())
+            {
+                if (!sid.StartsWith("S-1-") || sid.EndsWith("_Classes"))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    using RegistryKey hive = Registry.Users.OpenSubKey(sid, true);
+                    hive?.DeleteSubKeyTree(@"Software\PerformanceMonitor", false);
+                }
+                catch
+                {
+                    // One user's hive must not block the rest.
+                }
+            }
+        }
+        catch
+        {
+            // Enumeration itself is best effort.
+        }
+
+        foreach (string name in new[] { "PerformanceMonitorTray.log", "PerformanceMonitorTray.activate" })
+        {
+            try
+            {
+                File.Delete(Path.Combine(Path.GetTempPath(), name));
+            }
+            catch
+            {
+                // A log still held by a dying tray process may not delete;
+                // it is in %TEMP% and harmless.
+            }
+        }
+    }
+
+    private static void RemoveLoginStartupEverywhere()
+    {
+        RemoveLoginStartup();
+
+        try
+        {
+            foreach (string sid in Registry.Users.GetSubKeyNames())
+            {
+                if (!sid.StartsWith("S-1-") || sid.EndsWith("_Classes"))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    using RegistryKey key = Registry.Users.OpenSubKey(
+                        sid + @"\Software\Microsoft\Windows\CurrentVersion\Run",
+                        true);
+
+                    key?.DeleteValue(RunValueName, false);
+                }
+                catch
+                {
+                    // One user's hive must not block the rest.
+                }
+            }
+        }
+        catch
+        {
+            // Enumeration itself is best effort.
+        }
+    }
+
     private static void WriteUninstallEntry()
     {
         using RegistryKey key = Registry.LocalMachine.CreateSubKey(UninstallKey)
@@ -325,7 +460,7 @@ internal static class Installer
         key.SetValue("InstallLocation", InstallDirectory);
         key.SetValue("DisplayIcon", tray);
         key.SetValue("UninstallString", "\"" + uninstaller + "\" /uninstall");
-        key.SetValue("QuietUninstallString", "\"" + uninstaller + "\" /uninstall");
+        key.SetValue("QuietUninstallString", "\"" + uninstaller + "\" /uninstall /silent");
         key.SetValue("NoModify", 1, RegistryValueKind.DWord);
         key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
         key.SetValue("EstimatedSize", EstimateSize(), RegistryValueKind.DWord);
@@ -495,7 +630,7 @@ internal static class Installer
         if (HwinfoInstalled)
         {
             MessageBox.Show(
-                "HWiNFO is installed. Open the tray's HWiNFO panel to turn on Gadget reporting, then tick the readings you want.",
+                "HWiNFO is installed. Open the tray's HWiNFO panel and press Set up readings - it turns on Gadget reporting and ticks the temperature and fan readings for you.",
                 "Performance Monitor",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information);
@@ -514,6 +649,47 @@ internal static class Installer
             MessageBoxIcon.Warning);
     }
 
+    /// <summary>
+    /// Removes HWiNFO with winget when the user asked for it during PM
+    /// uninstall. Failures are reported but never fail the PM uninstall:
+    /// HWiNFO staying installed is a safe outcome.
+    /// </summary>
+    private static void UninstallHwinfo(Action<string> report)
+    {
+        try
+        {
+            string winget = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Microsoft",
+                "WindowsApps",
+                "winget.exe");
+
+            if (!File.Exists(winget))
+            {
+                report("winget is not available; HWiNFO was left installed.");
+                return;
+            }
+
+            string result = RunCapture(
+                winget,
+                "uninstall --id REALiX.HWiNFO -e --source winget --accept-source-agreements",
+                300000);
+
+            if (HwinfoInstalled)
+            {
+                report("HWiNFO could not be removed automatically; remove it from Apps and Features if you want it gone.\n\n" + Trim(result));
+            }
+            else
+            {
+                report("HWiNFO removed.");
+            }
+        }
+        catch (Exception exception)
+        {
+            report("HWiNFO removal failed; it was left installed. " + exception.Message);
+        }
+    }
+
     /// <summary>Runs a command hidden and returns its combined output.</summary>
     private static string RunCapture(string fileName, string arguments, int timeoutMs)
     {
@@ -529,8 +705,12 @@ internal static class Installer
         using Process process = Process.Start(info)
             ?? throw new InvalidOperationException("Could not start winget.");
 
-        string stdout = process.StandardOutput.ReadToEnd();
-        string stderr = process.StandardError.ReadToEnd();
+        // Read both streams asynchronously. Reading one to the end before
+        // the other can deadlock against a full pipe buffer, and a hung
+        // child holding stdout open would defeat the timeout entirely.
+
+        Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync();
+        Task<string> stderrTask = process.StandardError.ReadToEndAsync();
 
         if (!process.WaitForExit(timeoutMs))
         {
@@ -543,10 +723,11 @@ internal static class Installer
                 // Timed out.
             }
 
+            process.WaitForExit(5000);
             return "timed out";
         }
 
-        return (stdout + "\n" + stderr).Trim();
+        return (stdoutTask.Result + "\n" + stderrTask.Result).Trim();
     }
 
     /// <summary>Keeps the failure message readable when winget is verbose.</summary>
@@ -568,9 +749,19 @@ internal static class Installer
     {
         try
         {
+            // Wait for this uninstaller process to exit first. The previous
+            // fixed two-second delay raced the final confirmation dialog:
+            // the running Uninstall.exe image is locked, so the delete
+            // silently failed whenever the user was slower than the timer.
+            string pid = Process.GetCurrentProcess().Id.ToString();
+            string escaped = directory.Replace("'", "''");
+            string script =
+                "Wait-Process -Id " + pid + " -ErrorAction SilentlyContinue; " +
+                "Remove-Item -LiteralPath '" + escaped + "' -Recurse -Force -ErrorAction SilentlyContinue";
+
             Process.Start(new ProcessStartInfo(
-                "cmd.exe",
-                "/c timeout /t 2 >nul & rmdir /s /q \"" + directory + "\"")
+                "powershell.exe",
+                "-NoProfile -WindowStyle Hidden -NonInteractive -Command \"" + script + "\"")
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
@@ -629,8 +820,8 @@ internal static class Installer
         using Process process = Process.Start(info)
             ?? throw new InvalidOperationException("Could not start " + fileName + ".");
 
-        string stdout = process.StandardOutput.ReadToEnd();
-        string stderr = process.StandardError.ReadToEnd();
+        Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync();
+        Task<string> stderrTask = process.StandardError.ReadToEndAsync();
 
         if (!process.WaitForExit(timeoutMs))
         {
@@ -643,11 +834,12 @@ internal static class Installer
                 // Timed out.
             }
 
-            output = stdout + "\n" + stderr;
+            process.WaitForExit(5000);
+            output = "timed out";
             return -1;
         }
 
-        output = (stdout + "\n" + stderr).Trim();
+        output = (stdoutTask.Result + "\n" + stderrTask.Result).Trim();
         return process.ExitCode;
     }
 }

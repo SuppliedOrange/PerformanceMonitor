@@ -39,7 +39,9 @@ jobs:
         shell: pwsh
         run: |
           $env:CGO_ENABLED = '0'
-          go build -trimpath -ldflags "-s -w" -o PerformanceMonitor-Go.exe .
+          $svcVersion = (Select-String -Path installer\PerformanceMonitorSetup.csproj -Pattern '<Version>([^<]+)</Version>').Matches.Groups[1].Value
+          if (-not $svcVersion) { throw 'could not read version from installer csproj' }
+          go build -trimpath -ldflags "-s -w -X performancemonitor-go/internal/version.Value=$svcVersion" -o PerformanceMonitor-Go.exe .
           if (-not (Test-Path PerformanceMonitor-Go.exe)) { throw 'service build failed' }
 
       - name: Build the tray and installer
@@ -47,6 +49,23 @@ jobs:
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
           if (-not (Test-Path PerformanceMonitorSetup.exe)) { throw 'installer build failed' }
+
+      - name: Vet and test
+        shell: pwsh
+        run: |
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check versions line up
+        shell: pwsh
+        run: |
+          $setupVersion = (Select-String -Path installer\PerformanceMonitorSetup.csproj -Pattern '<Version>([^<]+)</Version>').Matches.Groups[1].Value
+          $trayVersion = (Select-String -Path tray\PerformanceMonitorTray.csproj -Pattern '<Version>([^<]+)</Version>').Matches.Groups[1].Value
+          $goVersion = (Select-String -Path internal\version\version.go -Pattern 'Value\s*=\s*"([^"]+)"').Matches.Groups[1].Value
+          Write-Output "setup=$setupVersion tray=$trayVersion go=$goVersion"
+          if ($setupVersion -ne $trayVersion -or $setupVersion -ne $goVersion) { throw "version mismatch" }
 
       - name: Check the tag matches the setup version
         if: startsWith(github.ref, 'refs/tags/v')
@@ -56,6 +75,9 @@ jobs:
           $version = (Get-Item PerformanceMonitorSetup.exe).VersionInfo.FileVersion
           Write-Output "tag $tag, setup $version"
           if (-not $version.StartsWith($tag)) { throw "Tag $tag does not match setup version $version" }
+          $trayFileVersion = (Get-Item PerformanceMonitorTray.exe).VersionInfo.FileVersion
+          Write-Output "tray $trayFileVersion"
+          if (-not $trayFileVersion.StartsWith($tag)) { throw "Tag $tag does not match tray version $trayFileVersion" }
 
       - name: Write the checksum
         shell: pwsh

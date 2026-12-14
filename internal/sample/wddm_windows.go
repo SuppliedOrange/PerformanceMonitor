@@ -480,8 +480,12 @@ func dxgiAdapters() (map[string]uint64, map[string]string, string) {
 		// IDXGIAdapter1::GetDesc1 is vtable slot 10.
 		if result := comCall(*adapter, 10, uintptr(unsafe.Pointer(desc))); result == 0 {
 
-			// Flag 0x2 marks a software adapter, which has no VRAM of its own.
-			if desc.Flags&0x2 == 0 && desc.DedicatedVideoMemory > 0 {
+			// Flags 0x1 and 0x2 mark remote and software adapters, which have
+			// no VRAM of their own. Zero-dedicated adapters are still kept:
+			// integrated GPUs report 0 here, and their usage counters are
+			// the whole point of this backend on such machines.
+
+			if desc.Flags&0x3 == 0 {
 
 				key := luidKey(desc.AdapterLuid)
 
@@ -493,17 +497,45 @@ func dxgiAdapters() (map[string]uint64, map[string]string, string) {
 		comRelease(*adapter)
 	}
 
-	primary := ""
+	return totals, names, pickPrimaryAdapter(totals, names)
+}
 
-	for key, total := range totals {
+// pickPrimaryAdapter chooses the adapter the counters are read for. The
+// diagnostic PERFMON_GPU_ADAPTER environment variable selects by case
+// insensitive substring of the adapter description. Otherwise the adapter
+// with the most dedicated memory wins, ties broken by LUID key so the choice
+// is stable; a machine whose adapters all report zero dedicated memory (a
+// lone integrated GPU) still gets its first adapter by that ordering.
+//
+// @param totals Adapter LUID key to dedicated bytes.
+// @param names Adapter LUID key to description.
+// @returns The chosen LUID key, or empty when there are no adapters.
+func pickPrimaryAdapter(totals map[string]uint64, names map[string]string) string {
 
-		if primary == "" || total > totals[primary] {
+	if wanted := strings.TrimSpace(os.Getenv("PERFMON_GPU_ADAPTER")); wanted != "" {
 
-			primary = key
+		lowered := strings.ToLower(wanted)
+
+		for key, name := range names {
+
+			if strings.Contains(strings.ToLower(name), lowered) {
+
+				return key
+			}
 		}
 	}
 
-	return totals, names, primary
+	best := ""
+
+	for key, total := range totals {
+
+		if best == "" || total > totals[best] || (total == totals[best] && key < best) {
+
+			best = key
+		}
+	}
+
+	return best
 }
 
 // luidKey normalises a DXGI LUID to the same form the PDH instances use.

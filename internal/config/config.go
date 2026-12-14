@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // Collect says which data sources to serve. These names match the Python keys.
@@ -142,7 +143,7 @@ func Load(path string) (Config, error) {
 
 	if shape.UserSID != nil {
 
-		result.UserSID = *shape.UserSID
+		result.UserSID = strings.TrimSpace(*shape.UserSID)
 	}
 
 	return result, nil
@@ -174,7 +175,7 @@ func Save(cfg Config) error {
 	shape.Collect.Hwinfo = cfg.Collect.Hwinfo
 	shape.UserSID = cfg.UserSID
 
-	raw, err := json.MarshalIndent(shape, "", "  ")
+	raw, err := encodePreservingUnknownKeys(cfg.Path, shape)
 
 	if err != nil {
 
@@ -202,4 +203,45 @@ func Save(cfg Config) error {
 	}
 
 	return nil
+}
+
+// encodePreservingUnknownKeys marshals the known settings while keeping any
+// other top level keys already present in the file, so a settings save never
+// silently drops keys written by hand or by a future version.
+//
+// @param path Existing config file, read for its unknown keys.
+// @param shape The known settings to write.
+// @returns The encoded document without a trailing newline.
+func encodePreservingUnknownKeys(path string, shape saveShape) ([]byte, error) {
+
+	preserved := map[string]json.RawMessage{}
+
+	if existing, err := os.ReadFile(path); err == nil {
+
+		// A malformed existing file contributes no preserved keys; the known
+		// settings are still written in full below.
+
+		_ = json.Unmarshal(existing, &preserved)
+	}
+
+	shapeRaw, err := json.Marshal(shape)
+
+	if err != nil {
+
+		return nil, err
+	}
+
+	known := map[string]json.RawMessage{}
+
+	if err := json.Unmarshal(shapeRaw, &known); err != nil {
+
+		return nil, err
+	}
+
+	for key, value := range known {
+
+		preserved[key] = value
+	}
+
+	return json.MarshalIndent(preserved, "", "  ")
 }

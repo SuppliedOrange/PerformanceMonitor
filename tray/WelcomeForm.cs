@@ -18,7 +18,15 @@ internal static class WelcomeState
         {
             using RegistryKey key = Registry.CurrentUser.OpenSubKey(KeyPath, false);
             object value = key?.GetValue(ValueName);
-            return value != null && Convert.ToInt32(value) != 0;
+
+            try
+            {
+                return value != null && Convert.ToInt32(value) != 0;
+            }
+            catch
+            {
+                return false;
+            }
         }
     }
 
@@ -99,7 +107,7 @@ internal sealed class WelcomeForm : Form
 
         AddRow(facts, "Service", ServiceText(status), 14);
         AddRow(facts, "GPU", GpuText(status), 46);
-        AddRow(facts, "HWiNFO", HwinfoText(status), 78);
+        AddRow(facts, "HWiNFO", HwinfoText(status, HwinfoProbe.Diagnose(status.UserSid)), 78);
         AddRow(facts, "Wallpaper", WallpaperText(status), 110);
 
         Label explanation = new()
@@ -123,7 +131,8 @@ internal sealed class WelcomeForm : Form
         };
         settings.Click += (_, _) =>
         {
-            Close();
+            // Stay open underneath: closing this first meant closing the
+            // child panel left the user on the desktop with no way back.
             _openSettings();
         };
 
@@ -135,7 +144,6 @@ internal sealed class WelcomeForm : Form
         };
         hwinfo.Click += (_, _) =>
         {
-            Close();
             _openHwinfo();
         };
 
@@ -215,14 +223,29 @@ internal sealed class WelcomeForm : Form
         }
     }
 
-    private static string HwinfoText(StatusInfo status)
+    private static string HwinfoText(StatusInfo status, HwinfoDiagnosis diagnosis)
     {
         if (status.HwinfoSensors > 0)
         {
             return status.HwinfoSensors + " readings published";
         }
 
-        return "not configured, temperatures missing";
+        if (!diagnosis.Installed)
+        {
+            return "not installed, temperatures missing";
+        }
+
+        if (!diagnosis.Running)
+        {
+            return "installed but not running, temperatures missing";
+        }
+
+        if (diagnosis.Sensors > 0)
+        {
+            return "publishing for your session but the service cannot see them";
+        }
+
+        return "running but no readings ticked for Gadget, temperatures missing";
     }
 
     private static string WallpaperText(StatusInfo status)

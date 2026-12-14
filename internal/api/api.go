@@ -1,14 +1,15 @@
 // Package api serves the two local endpoints the wallpapers use.
 //
-// It answers from memory. The Python service wrote the frame to disk every
-// second and re-read it per request, which raced the writer and produced
-// intermittent HTTP 500s ("Expecting value: line 1"). There is no disk access
-// on the request path here at all.
+// It answers from memory. Before v1.2.1 the Python service re-read its
+// frame file per request, which raced the writer and produced intermittent
+// HTTP 500s. v1.2.1 already serves from memory; it still writes the file and
+// spawns nvidia-smi every tick, neither of which happens on this request path.
 package api
 
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -170,7 +171,8 @@ func (s *Server) Handler() http.HandlerFunc {
 	}
 }
 
-// applyCORS reproduces the original header rules exactly.
+// applyCORS reproduces the original header rules, with one deliberate
+// tightening: the origin host must be exactly loopback (see isLoopbackOrigin).
 //
 // A request without Origin gets *, an opaque "null" origin is echoed as null,
 // and localhost pages are echoed back with Vary so a cache cannot mix them.
@@ -192,7 +194,7 @@ func applyCORS(writer http.ResponseWriter, request *http.Request) {
 
 		writer.Header().Set("Access-Control-Allow-Origin", "null")
 
-	case strings.HasPrefix(origin, "http://127.0.0.1"), strings.HasPrefix(origin, "http://localhost"):
+	case isLoopbackOrigin(origin):
 
 		writer.Header().Set("Access-Control-Allow-Origin", origin)
 		writer.Header().Add("Vary", "Origin")
@@ -200,6 +202,27 @@ func applyCORS(writer http.ResponseWriter, request *http.Request) {
 
 	writer.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
 	writer.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+}
+
+// isLoopbackOrigin reports whether an Origin header names a loopback HTTP
+// origin, judged by parsed host rather than prefix, so that
+// http://127.0.0.1.evil.example and http://127.0.0.1@evil.example do not
+// qualify the way the original prefix match allowed.
+//
+// @param origin Origin header value.
+// @returns True for http://127.0.0.1 or http://localhost, with any port.
+func isLoopbackOrigin(origin string) bool {
+
+	parsed, err := url.Parse(origin)
+
+	if err != nil || parsed.Scheme != "http" {
+
+		return false
+	}
+
+	host := strings.ToLower(parsed.Hostname())
+
+	return host == "127.0.0.1" || host == "localhost"
 }
 
 // writeJSON writes a complete body with the original headers.

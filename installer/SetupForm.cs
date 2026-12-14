@@ -10,12 +10,14 @@ internal sealed class SetupForm : Form
 {
     private readonly ToggleSwitch _startup;
     private readonly ToggleSwitch _hwinfo;
+    private readonly ToggleSwitch _uninstallHwinfo;
     private readonly FlatButton _install;
     private readonly FlatButton _uninstall;
     private readonly FlatButton _close;
     private readonly Label _status;
 
     private bool _installedNow;
+    private bool _busy;
 
     public SetupForm()
     {
@@ -61,7 +63,13 @@ internal sealed class SetupForm : Form
             Location = new Point(512, 14),
             Size = new Size(30, 30),
         };
-        closeButton.Click += (_, _) => Close();
+        closeButton.Click += (_, _) =>
+        {
+            if (!_busy)
+            {
+                Close();
+            }
+        };
 
         Controls.AddRange(new Control[] { icon, title, subtitle, closeButton });
 
@@ -102,7 +110,35 @@ internal sealed class SetupForm : Form
         Controls.Add(startupTitle);
         Controls.Add(startupDetail);
 
-        if (hwinfoInstalled)
+        if (installed && hwinfoInstalled)
+        {
+            _uninstallHwinfo = new ToggleSwitch
+            {
+                Location = new Point(24, 196),
+                Checked = false,
+            };
+
+            Label uninstallHwinfoTitle = Ui.Label(
+                "Also uninstall HWiNFO",
+                Theme.BodyStrong,
+                Theme.Text,
+                78,
+                193);
+            uninstallHwinfoTitle.BackColor = Theme.Background;
+
+            Label uninstallHwinfoDetail = Ui.Label(
+                "Removes HWiNFO with winget; leaving it installed is fine too",
+                Theme.Small,
+                Theme.Muted,
+                78,
+                211);
+            uninstallHwinfoDetail.BackColor = Theme.Background;
+
+            Controls.Add(_uninstallHwinfo);
+            Controls.Add(uninstallHwinfoTitle);
+            Controls.Add(uninstallHwinfoDetail);
+        }
+        else if (hwinfoInstalled)
         {
             Label installedHwinfo = Ui.Label(
                 "HWiNFO is already installed. Temperatures are available once its Gadget switch is on.",
@@ -216,7 +252,7 @@ internal sealed class SetupForm : Form
 
         KeyDown += (_, e) =>
         {
-            if (e.KeyCode == Keys.Escape)
+            if (e.KeyCode == Keys.Escape && !_busy)
             {
                 Close();
             }
@@ -231,6 +267,7 @@ internal sealed class SetupForm : Form
             return;
         }
 
+        _busy = true;
         _install.Enabled = false;
         _uninstall.Enabled = false;
         _close.Enabled = false;
@@ -260,6 +297,7 @@ internal sealed class SetupForm : Form
         }
         finally
         {
+            _busy = false;
             _install.Enabled = true;
             _uninstall.Enabled = true;
             _close.Enabled = true;
@@ -280,13 +318,16 @@ internal sealed class SetupForm : Form
             return;
         }
 
+        _busy = true;
         using ProgressForm progress = new("Removing Performance Monitor");
         progress.Show();
         Application.DoEvents();
 
         try
         {
-            Installer.Uninstall(progress.Report);
+            Installer.Uninstall(
+                progress.Report,
+                _uninstallHwinfo != null && _uninstallHwinfo.Checked);
         }
         catch (Exception exception)
         {
@@ -298,8 +339,20 @@ internal sealed class SetupForm : Form
                 MessageBoxIcon.Error);
         }
 
-        progress.Close();
+        progress.CloseAfterOperation();
+        _busy = false;
         Close();
+    }
+
+    /// <summary>Refuses every close path while an install is running.</summary>
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (_busy)
+        {
+            e.Cancel = true;
+        }
+
+        base.OnFormClosing(e);
     }
 
     private void Report(string message)
@@ -359,6 +412,7 @@ internal sealed class SetupForm : Form
 internal sealed class ProgressForm : Form
 {
     private readonly Label _label;
+    private bool _allowClose;
 
     public ProgressForm(string title)
     {
@@ -388,6 +442,24 @@ internal sealed class ProgressForm : Form
         };
 
         Controls.Add(_label);
+    }
+
+    /// <summary>Closes after the guarded operation has finished.</summary>
+    public void CloseAfterOperation()
+    {
+        _allowClose = true;
+        Close();
+    }
+
+    /// <summary>Refuses to close while the guarded operation is running.</summary>
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (!_allowClose)
+        {
+            e.Cancel = true;
+        }
+
+        base.OnFormClosing(e);
     }
 
     public void Report(string message)

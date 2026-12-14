@@ -14,6 +14,7 @@ import (
 	"math"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -109,6 +110,8 @@ type Sampler struct {
 	wddm    *wddmGpu
 	backend string
 	hwinfo  hwinfo.Reader
+	mutex   sync.Mutex
+	closed  bool
 	logf    func(format string, arguments ...any)
 
 	haveCPU    bool
@@ -156,17 +159,29 @@ func New(collect config.Collect, userSID string, logf func(format string, argume
 
 		sampler.nvml = openNVML()
 
+		// WDDM is opened even when NVML succeeds, as a runtime fallback: a
+		// driver restart that leaves NVML answering errors should degrade
+		// to counter readings instead of zeros forever.
+
+		sampler.wddm = openWDDM(logf)
+
 		if sampler.nvml != nil {
 
 			sampler.backend = "nvml"
-			logf("gpu: NVML backend")
+			if sampler.wddm != nil {
+
+				logf("gpu: NVML backend (WDDM fallback ready)")
+			} else {
+
+				logf("gpu: NVML backend")
+			}
 
 		} else {
 
 			// No NVIDIA driver. Try the WDDM counters, which cover AMD and
 			// Intel for load and memory, though not temperature.
 
-			sampler.wddm = openWDDM(logf)
+			// sampler.wddm was opened above as the fallback.
 
 			if sampler.wddm != nil {
 
@@ -194,6 +209,9 @@ func New(collect config.Collect, userSID string, logf func(format string, argume
 // @returns True when GPU values are real readings.
 func (s *Sampler) GPUAvailable() bool {
 
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
 	return s.nvml != nil || s.wddm != nil
 }
 
@@ -213,6 +231,16 @@ func (s *Sampler) GPUBackend() string {
 // Close releases the GPU libraries. It is safe to call twice.
 func (s *Sampler) Close() {
 
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	if s.closed {
+
+		return
+	}
+
+	s.closed = true
+
 	if s.nvml != nil {
 
 		s.nvml.Close()
@@ -230,6 +258,17 @@ func (s *Sampler) Close() {
 //
 // @returns The payload for this second.
 func (s *Sampler) Next() frame.Payload {
+
+	// The mutex serialises sampling against Close, so the GPU libraries are
+	// never shut down from under an in-flight reading.
+
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	if s.closed {
+
+		return frame.Payload{Timestamp: float64(time.Now().UnixNano()) / 1e9}
+	}
 
 	timestamp := float64(time.Now().UnixNano()) / 1e9
 

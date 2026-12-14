@@ -52,7 +52,7 @@ func New(userSID string) Reader {
 // Read returns the sensors from the best available location.
 //
 // Order matches the Python service: a configured SID first, then the machine
-// wide key. The current user key is added as a last resort because the README
+// wide key. Loaded user hives under HKEY_USERS are tried last, because the README
 // documented it even though the Python code never tried it.
 //
 // @returns Sensors in id order, never nil.
@@ -73,12 +73,74 @@ func (r Reader) Read() []frame.Sensor {
 		return sensors
 	}
 
-	if sensors := readPath(registry.CURRENT_USER, `SOFTWARE\HWiNFO64\VSB`); len(sensors) > 0 {
+	// Loaded user hives, for installs where HWiNFO publishes only under the
+	// interactive user's hive. CURRENT_USER would be wrong here: the service
+	// runs as LocalSystem, so its HKCU is the service profile, not the
+	// logged-on user's hive. Enumerating HKEY_USERS reaches the real one.
 
-		return sensors
+	for _, sid := range loadedUserSIDs() {
+
+		if sid == r.userSID {
+
+			continue
+		}
+
+		if sensors := readPath(registry.USERS, sid+`\SOFTWARE\HWiNFO64\VSB`); len(sensors) > 0 {
+
+			return sensors
+		}
 	}
 
 	return []frame.Sensor{}
+}
+
+// loadedUserSIDs lists security identifiers with a loaded hive, sorted so
+// the choice is deterministic when several users are logged on.
+//
+// @returns Sorted SID names, empty when enumeration is unavailable.
+func loadedUserSIDs() []string {
+
+	key, err := registry.OpenKey(registry.USERS, "", registry.ENUMERATE_SUB_KEYS|registry.QUERY_VALUE)
+
+	if err != nil {
+
+		return nil
+	}
+
+	defer key.Close()
+
+	names, err := key.ReadSubKeyNames(-1)
+
+	if err != nil {
+
+		return nil
+	}
+
+	return filterSidNames(names)
+}
+
+// filterSidNames keeps hive names that are security identifiers. The
+// _Classes side hives and .DEFAULT are excluded by the prefix rule.
+//
+// @param names Subkey names under HKEY_USERS.
+// @returns Sorted SID names.
+func filterSidNames(names []string) []string {
+
+	result := []string{}
+
+	for _, name := range names {
+
+		if !strings.HasPrefix(name, "S-1-") || strings.HasSuffix(name, "_Classes") {
+
+			continue
+		}
+
+		result = append(result, name)
+	}
+
+	sort.Strings(result)
+
+	return result
 }
 
 // readPath reads one registry key into sensors.

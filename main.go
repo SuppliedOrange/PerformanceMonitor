@@ -30,6 +30,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -68,6 +69,9 @@ type engine struct {
 	httpServer *http.Server
 	stop       chan struct{}
 	done       chan struct{}
+	closeOnce  sync.Once
+
+	frameWriteFailed bool
 
 	paused      atomic.Bool
 	hwinfoCount atomic.Int64
@@ -278,8 +282,9 @@ func (h *serviceHandler) Execute(_ []string, requests <-chan svc.ChangeRequest, 
 
 	if err != nil {
 
-		h.logger.Printf("config error: %v", err)
-		return false, 1
+		h.logger.Printf("config error, using defaults: %v", err)
+		// Degrade instead of exiting, so the control channel below still serves
+		// and the tray can show the problem instead of a vanished service.
 	}
 
 	h.logger.Printf("%s starting (port %d)", version.Value, cfg.Port)
@@ -288,8 +293,9 @@ func (h *serviceHandler) Execute(_ []string, requests <-chan svc.ChangeRequest, 
 
 	if err := supervisor.Start(); err != nil {
 
-		h.logger.Printf("start error: %v", err)
-		return false, 1
+		h.logger.Printf("start error, monitoring off until fixed: %v", err)
+		// Degrade instead of exiting, so the control channel below still serves
+		// and the tray can show the problem instead of a vanished service.
 	}
 
 	go func() {
@@ -454,6 +460,25 @@ func (s *supervisor) Reload(payload control.ConfigPayload) error {
 	updated.Collect.Hwinfo = payload.Hwinfo
 	updated.UserSID = payload.UserSID
 
+	wasRunning := s.engine != nil
+	wasPaused := wasRunning && s.engine.Paused()
+
+	// When monitoring is off, reload only persists the settings. Starting an
+	// engine here would silently turn monitoring back on whenever the tray
+	// saves anything at all.
+
+	if !wasRunning {
+
+		if err := config.Save(updated); err != nil {
+
+			return fmt.Errorf("save settings: %w", err)
+		}
+
+		s.cfg = updated
+
+		return nil
+	}
+
 	// A port change cannot be applied beside the old listener, so the engine is
 	// closed first. If anything fails the old configuration is brought back.
 
@@ -469,16 +494,27 @@ func (s *supervisor) Reload(payload control.ConfigPayload) error {
 
 		s.logger.Printf("reload failed, restoring previous settings: %v", err)
 		s.cfg = previous
-		_ = s.startLocked()
+		if restartErr := s.startLocked(); restartErr != nil {
+
+			s.logger.Printf("restart with previous settings also failed: %v", restartErr)
+		}
 
 		return err
+	}
+
+	if wasPaused {
+
+		instance.SetPaused(true)
 	}
 
 	if err := config.Save(updated); err != nil {
 
 		instance.Close()
 		s.cfg = previous
-		_ = s.startLocked()
+		if restartErr := s.startLocked(); restartErr != nil {
+
+			s.logger.Printf("restart with previous settings also failed: %v", restartErr)
+		}
 
 		return fmt.Errorf("save settings: %w", err)
 	}
@@ -633,6 +669,8 @@ func startEngine(cfg config.Config, logger *log.Logger) (*engine, error) {
 		}
 	}()
 
+	writeFrameFile(cfg, body, &instance.frameWriteFailed, logger)
+
 	go instance.loop()
 
 	logger.Printf(
@@ -685,6 +723,8 @@ func (e *engine) loop() {
 			if err == nil {
 
 				e.server.SetBody(body)
+
+				writeFrameFile(e.cfg, body, &e.frameWriteFailed, e.logger)
 			}
 
 			if sensors, ok := payload.Hwinfo.([]frame.Sensor); ok {
@@ -727,13 +767,65 @@ func (e *engine) loop() {
 // Close stops sampling and the listener, then waits for the loop to exit.
 func (e *engine) Close() {
 
-	close(e.stop)
+	e.closeOnce.Do(func() {
 
-	_ = e.httpServer.Close()
+		close(e.stop)
 
-	e.sampler.Close()
+		_ = e.httpServer.Close()
 
-	<-e.done
+		// Wait for the sampling loop to leave Next() before closing the
+		// sampler, so GPU libraries are never shut down mid-reading. The
+		// sampler mutex is the second line of defence for stray callers.
+
+		<-e.done
+
+		e.sampler.Close()
+	})
+}
+
+// writeFrameFile rewrites performance.json beside config.json, as the Python
+// service did every tick, for anything that reads the file instead of HTTP.
+// The write is temp-plus-rename so a reader never sees a torn document, and
+// a failure is logged once rather than every second.
+//
+// @param cfg Effective configuration, for the data directory.
+// @param body Complete JSON document for this tick.
+// @param alreadyFailed Set on the first failure, to log only once.
+// @param logger Destination for the one failure line.
+func writeFrameFile(cfg config.Config, body []byte, alreadyFailed *bool, logger *log.Logger) {
+
+	directory := filepath.Dir(cfg.Path)
+
+	target := filepath.Join(directory, "performance.json")
+
+	temporary := target + ".tmp"
+
+	fail := func(err error) {
+
+		if !*alreadyFailed {
+
+			*alreadyFailed = true
+			logger.Printf("write performance.json: %v", err)
+		}
+	}
+
+	if err := os.MkdirAll(directory, 0o755); err != nil {
+
+		fail(err)
+		return
+	}
+
+	if err := os.WriteFile(temporary, body, 0o644); err != nil {
+
+		fail(err)
+		return
+	}
+
+	if err := os.Rename(temporary, target); err != nil {
+
+		_ = os.Remove(temporary)
+		fail(err)
+	}
 }
 
 // SetPaused freezes or resumes sampling and reports it on /status.
@@ -837,8 +929,10 @@ func runConsole() {
 
 	if err != nil {
 
-		fmt.Fprintln(os.Stderr, "config:", err)
-		os.Exit(1)
+		// Match the service: a malformed file degrades to defaults with a
+		// warning instead of refusing to run at all.
+
+		fmt.Fprintln(os.Stderr, "config warning, using defaults:", err)
 	}
 
 	if *port != 0 {
@@ -959,6 +1053,19 @@ func installService() error {
 	}
 
 	defer service.Close()
+
+	// Restart on failure, so a crash does not leave monitoring dead until
+	// someone notices. A refusal here is a warning, not a failed install.
+
+	if err := service.SetRecoveryActions([]mgr.RecoveryAction{
+
+		{Type: mgr.ServiceRestart, Delay: time.Minute},
+		{Type: mgr.ServiceRestart, Delay: time.Minute},
+		{Type: mgr.ServiceRestart, Delay: time.Minute},
+	}, 86400); err != nil {
+
+		fmt.Println("warning: could not set service recovery actions:", err)
+	}
 
 	if err := service.Start(); err != nil {
 

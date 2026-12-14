@@ -79,6 +79,16 @@ type Response struct {
 // @returns The error that ended the loop, normally only on shutdown.
 func Serve(handler func(Request) Response) error {
 
+	return ServeOnPipe(PipeName, handler)
+}
+
+// ServeOnPipe is Serve on an explicit pipe name, for tests that cannot use
+// the fixed production name while the real service is running.
+//
+// @param pipeName Full pipe path, for example \\.\pipe\Example.
+// @param handler Called once per request.
+func ServeOnPipe(pipeName string, handler func(Request) Response) error {
+
 	descriptor, err := windows.SecurityDescriptorFromString(pipeSDDL)
 
 	if err != nil {
@@ -93,7 +103,7 @@ func Serve(handler func(Request) Response) error {
 
 	for {
 
-		name, err := windows.UTF16PtrFromString(PipeName)
+		name, err := windows.UTF16PtrFromString(pipeName)
 
 		if err != nil {
 
@@ -127,10 +137,17 @@ func Serve(handler func(Request) Response) error {
 			continue
 		}
 
-		serveConnection(handle, handler)
+		// Each connection is handled on its own goroutine, so one silent or
+		// slow client cannot starve every other caller behind the accept
+		// loop. The handler serialises itself where it must.
 
-		_ = windows.DisconnectNamedPipe(handle)
-		windows.CloseHandle(handle)
+		go func(connected windows.Handle) {
+
+			defer windows.DisconnectNamedPipe(connected)
+			defer windows.CloseHandle(connected)
+
+			serveConnection(connected, handler)
+		}(handle)
 	}
 }
 
@@ -229,9 +246,19 @@ func writeMessage(handle windows.Handle, response Response) error {
 // @returns The service response.
 func Call(request Request) (Response, error) {
 
+	return CallOnPipe(PipeName, request)
+}
+
+// CallOnPipe is Call on an explicit pipe name, for tests.
+//
+// @param pipeName Full pipe path, for example \\.\pipe\Example.
+// @param request Command to send.
+// @returns The service response.
+func CallOnPipe(pipeName string, request Request) (Response, error) {
+
 	var response Response
 
-	name, err := windows.UTF16PtrFromString(PipeName)
+	name, err := windows.UTF16PtrFromString(pipeName)
 
 	if err != nil {
 

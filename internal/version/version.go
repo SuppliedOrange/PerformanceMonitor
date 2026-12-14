@@ -2,4 +2,8 @@
 package version
 
 // Value is reported by the control channel and the tray tooltip.
-const Value = "0.2.3"
+//
+// Release builds stamp it from the tag with
+// -ldflags "-X performancemonitor-go/internal/version.Value=<version>".
+// The default is kept in step with the .csproj versions by CI.
+var Value = "0.3.2"

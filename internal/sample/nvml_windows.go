@@ -29,6 +29,23 @@ type nvmlMemory struct {
 	Used  uint64
 }
 
+// nvmlMemoryVersion2 is the version word nvmlDeviceGetMemoryInfo_v2 expects
+// in the struct version field before the call: format 2 in the top byte and
+// the struct size (40) in the low byte. Verified against the installed
+// driver: other encodings are rejected with NVML_ERROR_INVALID_ARGUMENT.
+const nvmlMemoryVersion2 = 0x02000028
+
+// nvmlMemoryV2 mirrors nvmlMemory_v2_t. Total, reserved, free and used sum
+// to the device total; used excludes the reserved amount.
+type nvmlMemoryV2 struct {
+
+	Version  uint32
+	Total    uint64
+	Reserved uint64
+	Free     uint64
+	Used     uint64
+}
+
 // gpuStats is the first GPU, which is what the Python service read from the
 // first line of nvidia-smi output. HasTemperature is false when the backend
 // cannot read a temperature.
@@ -51,13 +68,14 @@ type nvml struct {
 
 	handle uintptr
 
-	init      *windows.LazyProc
-	shutdown  *windows.LazyProc
-	getCount  *windows.LazyProc
-	getHandle *windows.LazyProc
-	getUtil   *windows.LazyProc
-	getMemory *windows.LazyProc
-	getTemp   *windows.LazyProc
+	init        *windows.LazyProc
+	shutdown    *windows.LazyProc
+	getCount    *windows.LazyProc
+	getHandle   *windows.LazyProc
+	getUtil     *windows.LazyProc
+	getMemory   *windows.LazyProc
+	getMemoryV2 *windows.LazyProc
+	getTemp     *windows.LazyProc
 }
 
 // openNVML loads and initialises the driver library.
@@ -94,14 +112,15 @@ func openNVML() *nvml {
 	}
 
 	reader := &nvml{
-		dll:       library,
-		init:      library.NewProc("nvmlInit_v2"),
-		shutdown:  library.NewProc("nvmlShutdown"),
-		getCount:  library.NewProc("nvmlDeviceGetCount_v2"),
-		getHandle: library.NewProc("nvmlDeviceGetHandleByIndex_v2"),
-		getUtil:   library.NewProc("nvmlDeviceGetUtilizationRates"),
-		getMemory: library.NewProc("nvmlDeviceGetMemoryInfo"),
-		getTemp:   library.NewProc("nvmlDeviceGetTemperature"),
+		dll:         library,
+		init:        library.NewProc("nvmlInit_v2"),
+		shutdown:    library.NewProc("nvmlShutdown"),
+		getCount:    library.NewProc("nvmlDeviceGetCount_v2"),
+		getHandle:   library.NewProc("nvmlDeviceGetHandleByIndex_v2"),
+		getUtil:     library.NewProc("nvmlDeviceGetUtilizationRates"),
+		getMemory:   library.NewProc("nvmlDeviceGetMemoryInfo"),
+		getMemoryV2: library.NewProc("nvmlDeviceGetMemoryInfo_v2"),
+		getTemp:     library.NewProc("nvmlDeviceGetTemperature"),
 	}
 
 	if result, _, _ := reader.init.Call(); result != nvmlSuccess {
@@ -145,6 +164,8 @@ func (n *nvml) Read() *gpuStats {
 
 	stats := &gpuStats{}
 
+	succeeded := false
+
 	var utilization nvmlUtilization
 
 	if result, _, _ := n.getUtil.Call(
@@ -152,25 +173,54 @@ func (n *nvml) Read() *gpuStats {
 		uintptr(unsafe.Pointer(&utilization)),
 	); result == nvmlSuccess {
 
+		succeeded = true
+
 		stats.Usage = float64(utilization.GPU)
 	}
 
-	var memory nvmlMemory
+	// Prefer the v2 call: its used figure excludes system-reserved memory,
+	// which is what nvidia-smi reports, while the v1 call counts reserved
+	// memory as used. A missing v2 entry point leaves the struct zeroed
+	// apart from the version word set here, which the Total check catches.
 
-	if result, _, _ := n.getMemory.Call(
+	var memoryV2 nvmlMemoryV2
+
+	memoryV2.Version = nvmlMemoryVersion2
+
+	memoryOK := false
+
+	if result, _, _ := n.getMemoryV2.Call(
 		n.handle,
-		uintptr(unsafe.Pointer(&memory)),
-	); result == nvmlSuccess {
+		uintptr(unsafe.Pointer(&memoryV2)),
+	); result == nvmlSuccess && memoryV2.Total > 0 {
 
-		stats.MemoryUsed = memory.Used
-		stats.MemoryTotal = memory.Total
+		stats.MemoryUsed = memoryV2.Used
+		stats.MemoryTotal = memoryV2.Total
+		memoryOK = true
+	}
 
-		if memory.Total > 0 {
+	if !memoryOK {
 
-			// Percent used, in the same shape nvidia-smi reports it.
+		var memory nvmlMemory
 
-			stats.MemoryPercent = float64(memory.Used) / float64(memory.Total) * 100
+		if result, _, _ := n.getMemory.Call(
+			n.handle,
+			uintptr(unsafe.Pointer(&memory)),
+		); result == nvmlSuccess {
+
+			stats.MemoryUsed = memory.Used
+			stats.MemoryTotal = memory.Total
+			memoryOK = memory.Total > 0
 		}
+	}
+
+	if memoryOK {
+
+		succeeded = true
+
+		// Percent used, in the same shape nvidia-smi reports it.
+
+		stats.MemoryPercent = float64(stats.MemoryUsed) / float64(stats.MemoryTotal) * 100
 	}
 
 	var temperature uint32
@@ -185,6 +235,15 @@ func (n *nvml) Read() *gpuStats {
 
 		stats.Temperature = float64(temperature)
 		stats.HasTemperature = true
+	}
+
+	if !succeeded {
+
+		// Every utilisation and memory query failed this tick, for example
+		// because the driver restarted. Returning nil lets the caller fall
+		// back to the WDDM counters instead of reporting zeros forever.
+
+		return nil
 	}
 
 	return stats

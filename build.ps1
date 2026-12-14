@@ -14,8 +14,10 @@ $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $payload = Join-Path $root 'installer\payload'
 
-Get-Process PerformanceMonitorTray -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 500
+if (Get-Process PerformanceMonitorTray -ErrorAction SilentlyContinue) {
+
+    throw 'PerformanceMonitorTray.exe is running. Stop it before rebuilding; this script no longer kills it for you.'
+}
 
 & (Join-Path $root 'tray\build.ps1')
 
@@ -28,6 +30,16 @@ if (-not $ServiceExe) {
 if (-not (Test-Path $ServiceExe)) {
 
     throw "Service binary not found: $ServiceExe"
+}
+
+$newestSource = Get-ChildItem -Recurse -Include *.go $root |
+    Where-Object { $_.FullName -notmatch '\\bin\\|\\obj\\' } |
+    Sort-Object LastWriteTime -Descending |
+    Select-Object -First 1
+
+if ($newestSource -and $newestSource.LastWriteTime -gt (Get-Item $ServiceExe).LastWriteTime) {
+
+    Write-Warning "Service binary is older than $($newestSource.FullName); rebuild it with go build first."
 }
 
 New-Item -ItemType Directory -Force -Path $payload | Out-Null

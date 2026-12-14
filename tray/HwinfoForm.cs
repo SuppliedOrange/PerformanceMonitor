@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -73,7 +75,7 @@ internal static class HwinfoProbe
         key.SetValue("EnableVSB", 1, RegistryValueKind.DWord);
     }
 
-    private static string FindInstallPath()
+    internal static string FindInstallPath()
     {
         string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
         string programFilesX86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
@@ -120,7 +122,9 @@ internal static class HwinfoProbe
 
     private static int CountSensors(string userSid)
     {
-        if (!string.IsNullOrWhiteSpace(userSid))
+        userSid = (userSid ?? "").Trim();
+
+        if (userSid.Length > 0)
         {
             int perUser = CountLabels(
                 Registry.Users,
@@ -180,7 +184,7 @@ internal static class HwinfoProbe
 /// <summary>The HWiNFO explanation and installer panel.</summary>
 internal sealed class HwinfoForm : Form
 {
-    private readonly StatusInfo _status;
+    private StatusInfo _status;
 
     private readonly Label _installedValue;
     private readonly Label _runningValue;
@@ -191,6 +195,11 @@ internal sealed class HwinfoForm : Form
     private readonly FlatButton _install;
     private readonly FlatButton _download;
     private readonly FlatButton _launch;
+    private readonly FlatButton _setupButton;
+    private readonly System.Windows.Forms.Timer _pollTimer;
+    private bool _setupRunning;
+    private int _refreshingStatus;
+    private string _setupOverride;
 
     private HwinfoDiagnosis _diagnosis;
 
@@ -198,6 +207,10 @@ internal sealed class HwinfoForm : Form
     {
         _status = status;
         _diagnosis = HwinfoProbe.Diagnose(status.UserSid);
+
+        _pollTimer = new System.Windows.Forms.Timer { Interval = 3000 };
+        _pollTimer.Tick += (_, _) => PollTick();
+        _pollTimer.Start();
 
         Text = "HWiNFO sensors";
         FormBorderStyle = FormBorderStyle.None;
@@ -305,11 +318,21 @@ internal sealed class HwinfoForm : Form
 
         _launch = new FlatButton
         {
-            Text = "Launch HWiNFO",
+            Text = "Launch manually",
             Location = new Point(20, 410),
-            Size = new Size(130, 34),
+            Size = new Size(150, 34),
         };
         _launch.Click += (_, _) => LaunchHwinfo();
+
+        _setupButton = new FlatButton
+        {
+            Text = "Set up readings",
+            Accent = true,
+            Font = Theme.Small,
+            Location = new Point(20, 410),
+            Size = new Size(140, 34),
+        };
+        _setupButton.Click += (_, _) => StartSetup();
 
         FlatButton check = new()
         {
@@ -331,7 +354,7 @@ internal sealed class HwinfoForm : Form
         };
         close.Click += (_, _) => Close();
 
-        Controls.AddRange(new Control[] { _install, _download, _launch, check, close });
+        Controls.AddRange(new Control[] { _install, _download, _launch, _setupButton, check, close });
 
         MouseDown += DragWindow;
         title.MouseDown += DragWindow;
@@ -359,6 +382,213 @@ internal sealed class HwinfoForm : Form
             Location = new Point(x, y),
         };
 
+    /// <summary>Runs the elevated one-click setup pass and tracks its log.</summary>
+    private void StartSetup()
+    {
+        if (_setupRunning)
+        {
+            return;
+        }
+
+        if (HwinfoProbe.IsRunning())
+        {
+            _setupOverride =
+                "Close HWiNFO completely first (right-click its tray icon and choose Exit), " +
+                "then press Set up readings again.";
+            RefreshState();
+            return;
+        }
+
+        _setupRunning = true;
+        _setupOverride = "Starting setup... approve the Windows prompt if one appears.";
+
+        try
+        {
+            File.WriteAllText(HwinfoSetup.LogPath, "");
+        }
+        catch
+        {
+            // A stale log is harmless; the helper appends its own session line.
+        }
+
+        RefreshState();
+
+        Task.Run(() =>
+        {
+            int code;
+
+            try
+            {
+                using Process helper = Process.Start(new ProcessStartInfo(
+                    Application.ExecutablePath,
+                    "--hwinfo-setup")
+                {
+                    Verb = "runas",
+                    UseShellExecute = true,
+                });
+
+                if (helper == null)
+                {
+                    code = -1;
+                }
+                else
+                {
+                    helper.WaitForExit();
+                    code = helper.ExitCode;
+                }
+            }
+            catch
+            {
+                // Declined UAC prompt or a start failure lands here.
+                code = -1;
+            }
+
+            try
+            {
+                BeginInvoke(new Action(() => SetupFinished(code)));
+            }
+            catch
+            {
+                // The panel was closed while setup ran; the helper itself
+                // continues independently and finishes the job.
+            }
+        });
+    }
+
+    private void SetupFinished(int code)
+    {
+        _setupRunning = false;
+        _diagnosis = HwinfoProbe.Diagnose(_status.UserSid);
+
+        switch (code)
+        {
+            case 0:
+                _setupOverride = null;
+                break;
+            case 2:
+                _setupOverride =
+                    "HWiNFO is still running. Close it completely (tray icon -> Exit), " +
+                    "then press Set up readings again.";
+                break;
+            case 3:
+                _setupOverride =
+                    "Automatic setup could not read HWiNFO sensors. Fallback: leave HWiNFO running, " +
+                    "open its Configure Sensors gear, HWiNFO Gadget tab, and tick Report value in Gadget " +
+                    "for the temperature and fan readings you want.";
+                break;
+            case 4:
+                _setupOverride =
+                    "No matching temperature or fan readings were found to tick automatically. " +
+                    "Tick readings manually: gear -> HWiNFO Gadget tab -> Report value in Gadget.";
+                break;
+            case 6:
+                _setupOverride =
+                    "Readings were configured but did not appear yet. Make sure the HWiNFO Sensors " +
+                    "window is running (minimized to its tray icon is fine), then press Check again.";
+                break;
+            default:
+                _setupOverride =
+                    "Automatic setup was cancelled or failed. Manual fallback: HWiNFO gear -> " +
+                    "HWiNFO Gadget tab -> tick Report value in Gadget for the readings you want.";
+                break;
+        }
+
+        RefreshStatusAsync();
+        RefreshState();
+    }
+
+    /// <summary>Periodic refresh while the panel is open.</summary>
+    private void PollTick()
+    {
+        if (_setupRunning)
+        {
+            string last = ReadLastSetupLogLine();
+
+            if (!string.IsNullOrEmpty(last))
+            {
+                _setupOverride = "Setting up: " + last;
+                _guidance.Text = _setupOverride;
+            }
+
+            return;
+        }
+
+        _diagnosis = HwinfoProbe.Diagnose(_status.UserSid);
+        RefreshStatusAsync();
+        RefreshState();
+    }
+
+    private void RefreshStatusAsync()
+    {
+        if (Interlocked.CompareExchange(ref _refreshingStatus, 1, 0) != 0)
+        {
+            return;
+        }
+
+        Task.Run(() =>
+        {
+            try
+            {
+                StatusInfo fresh = PipeClient.GetStatus();
+
+                try
+                {
+                    BeginInvoke(new Action(() =>
+                    {
+                        _status = fresh;
+                        RefreshState();
+                    }));
+                }
+                catch
+                {
+                    // The panel closed meanwhile.
+                }
+            }
+            catch
+            {
+                // Keep showing the last known status.
+            }
+            finally
+            {
+                Volatile.Write(ref _refreshingStatus, 0);
+            }
+        });
+    }
+
+    private static string ReadLastSetupLogLine()
+    {
+        try
+        {
+            if (!File.Exists(HwinfoSetup.LogPath))
+            {
+                return null;
+            }
+
+            string[] lines = File.ReadAllLines(HwinfoSetup.LogPath);
+
+            for (int i = lines.Length - 1; i >= 0; i--)
+            {
+                if (!string.IsNullOrWhiteSpace(lines[i]))
+                {
+                    return lines[i].Trim();
+                }
+            }
+        }
+        catch
+        {
+            // The helper may be writing right now; try again next tick.
+        }
+
+        return null;
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        _pollTimer.Stop();
+        _pollTimer.Dispose();
+        base.OnFormClosed(e);
+    }
+
     private void RefreshState()
     {
         bool gadgetEnabled = HwinfoProbe.GadgetEnabled;
@@ -366,45 +596,77 @@ internal sealed class HwinfoForm : Form
         _installedValue.Text = _diagnosis.Installed ? _diagnosis.InstallPath : "not found";
         _runningValue.Text = _diagnosis.Running ? "yes" : "no";
         _gadgetValue.Text = gadgetEnabled ? "on" : "off";
-        _sensorsValue.Text = _diagnosis.Sensors.ToString();
+        int serviceSensors = _status.HwinfoSensors;
+
+        if (serviceSensors > 0)
+        {
+            _setupOverride = null;
+        }
+
+        // The service count is authoritative while it runs. The tray-side
+        // count reads this user's hives, which the LocalSystem service may
+        // not see, so it is only shown when the service is not running.
+        _sensorsValue.Text = (_status.Running ? serviceSensors : _diagnosis.Sensors).ToString();
         _enableGadget.Visible = !gadgetEnabled;
 
-        if (_diagnosis.Sensors > 0)
+        if (serviceSensors > 0)
         {
             _guidance.Text =
-                "HWiNFO is publishing " + _diagnosis.Sensors + " readings, and the service can see them.\n\n" +
+                "HWiNFO is publishing " + serviceSensors + " readings, and the service can see them.\n\n" +
                 "The service re-reads the registry every five seconds, so the wallpaper picks them up on its own.\n\n" +
-                "If one value is missing, tick \"Report value in gadget\" for that reading in HWiNFO and press Check again.";
+                "If one value is missing, tick \"Report value in gadget\" for that reading in HWiNFO and press Check again.\n\n" +
+                "Leave HWiNFO running (minimized to its tray icon is fine). Exiting HWiNFO stops the readings.";
+        }
+        else if (_diagnosis.Sensors > 0)
+        {
+            _guidance.Text =
+                "HWiNFO is publishing " + _diagnosis.Sensors + " readings for your signed-in session, but the service cannot see any" +
+                (_status.Running ? "." : " because the service is not running.") + "\n\n" +
+                "The service runs as SYSTEM. Check the user_sid field in config.json in the data folder: run whoami /user, put that SID there, then restart the service from the tray menu.";
         }
         else if (!_diagnosis.Installed)
         {
             _guidance.Text =
                 "HWiNFO is not installed.\n\n" +
-                "HWiNFO publishes the readings Windows cannot read: CPU die temperature, clocks, fan speeds and voltages.\n\n" +
-                "Use the install or download button, then start HWiNFO once in sensors-only mode and press Check again.";
+                "1. Install HWiNFO with a button below.\n" +
+                "2. Then press \"Set up readings\" - it configures and ticks the temperature/fan readings automatically.";
+        }
+        else if (!_diagnosis.Running)
+        {
+            _guidance.Text =
+                "HWiNFO is not running, so nothing can publish yet - the Gadget switch alone will not show readings until it is.\n\n" +
+                "Press \"Set up readings\" below (recommended): it launches HWiNFO, ticks the temperature and fan readings, " +
+                "and relaunches it minimized. Approve the Windows prompt when it appears.\n\n" +
+                "Manual alternative: press \"Launch manually\", choose Sensors-only in its start window, click Start, " +
+                "then gear > HWiNFO Gadget tab > tick readings. Leave HWiNFO running (minimized to the tray is fine); " +
+                "exiting it stops the readings.";
         }
         else if (!gadgetEnabled)
         {
             _guidance.Text =
                 "The Gadget switch is off.\n\n" +
                 "Press \"Turn on Gadget switch\" above. If HWiNFO is running, close it first: it holds settings in memory and rewrites them on exit.\n\n" +
+                "Or press \"Set up readings\" below - it turns the switch on as part of setup and will ask you to close HWiNFO first.\n\n" +
                 "The same switch is in HWiNFO: Sensors window > gear (Settings) > HWiNFO Gadget > \"Enable reporting to Gadget\".";
         }
         else
         {
             _guidance.Text =
                 "The Gadget switch is on, but no readings are published yet.\n\n" +
-                "In HWiNFO: Sensors window > gear (Settings) > HWiNFO Gadget > tick every reading you want under \"Report value in gadget\" > OK.\n\n" +
+                "Press \"Set up readings\" below and this panel will tick the temperature and fan readings for you. " +
+                "Or do it manually in HWiNFO: Sensors window > gear (Settings) > HWiNFO Gadget > tick every reading you want under \"Report value in gadget\" > OK.\n\n" +
                 "Leave HWiNFO running. The service re-reads the registry every five seconds, so nothing needs restarting.";
         }
 
         _install.Visible = !_diagnosis.Installed;
         _download.Visible = !_diagnosis.Installed;
         _launch.Visible = _diagnosis.Installed && !_diagnosis.Running;
+        _setupButton.Visible = _diagnosis.Installed && !_setupRunning && serviceSensors == 0 && _diagnosis.Sensors == 0;
+        _setupButton.Enabled = !_setupRunning;
 
         int x = 20;
 
-        foreach (FlatButton button in new[] { _install, _download, _launch })
+        foreach (FlatButton button in new[] { _install, _download, _launch, _setupButton })
         {
             if (!button.Visible)
             {
@@ -413,6 +675,11 @@ internal sealed class HwinfoForm : Form
 
             button.Left = x;
             x += button.Width + 10;
+        }
+
+        if (_setupOverride != null)
+        {
+            _guidance.Text = _setupOverride;
         }
     }
 

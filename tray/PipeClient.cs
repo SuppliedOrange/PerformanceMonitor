@@ -55,6 +55,19 @@ internal static class PipeClient
 
         pipe.Connect(1000);
 
+        // Bound every read: Connect's timeout does not cover a service that
+        // accepts the pipe and then never replies, which would otherwise
+        // hang the calling (possibly UI) thread forever.
+
+        try
+        {
+            pipe.ReadTimeout = 3000;
+        }
+        catch
+        {
+            // Timeout support varies; an unbounded read still works.
+        }
+
         // Write raw bytes. A StreamWriter disposed after the service closes the
         // pipe flushes into it and throws, losing a valid reply.
         byte[] payload = Encoding.UTF8.GetBytes(request + "\n");
@@ -155,5 +168,42 @@ internal static class PipeClient
         => value ? "true" : "false";
 
     private static string Escape(string value)
-        => value.Replace("\\", "\\\\").Replace("\"", "\\\"");
+    {
+        StringBuilder builder = new();
+
+        foreach (char character in value)
+        {
+            switch (character)
+            {
+                case '\\':
+                    builder.Append("\\\\");
+                    break;
+                case '"':
+                    builder.Append("\\\"");
+                    break;
+                case '\n':
+                    builder.Append("\\n");
+                    break;
+                case '\r':
+                    builder.Append("\\r");
+                    break;
+                case '\t':
+                    builder.Append("\\t");
+                    break;
+                default:
+                    if (character < ' ')
+                    {
+                        builder.Append($"\\u{(int)character:x4}");
+                    }
+                    else
+                    {
+                        builder.Append(character);
+                    }
+
+                    break;
+            }
+        }
+
+        return builder.ToString();
+    }
 }

@@ -1,3 +1,4 @@
+#!/bin/sh
 # Build the Windows service binary.
 #
 # Run from the repository root:
